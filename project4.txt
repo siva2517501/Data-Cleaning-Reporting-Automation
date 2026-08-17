@@ -1,0 +1,344 @@
+import io
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+# 1. Page Configuration
+st.set_page_config(
+    page_title="Data Cleaning & Reporting Automation",
+    page_icon="🧹",
+    layout="wide",
+)
+
+st.markdown(
+    """
+    <style>
+    .main { background-color: #f8f9fa; }
+    .stMetric { background-color: #ffffff; padding: 15px; border-radius: 10px; box-shadow: 0 2px 4px rgba(0,0,0,0.05); }
+    </style>
+""",
+    unsafe_allow_html=True,
+)
+
+
+# 2. Function to Generate Sample Messy Dataset
+@st.cache_data
+def load_messy_sample_data():
+  data = {
+      "CustomerID": [
+          101,
+          102,
+          103,
+          104,
+          105,
+          102,
+          106,
+          107,
+          None,
+          109,
+      ],  # Duplicate & Missing
+      "Customer Name": [
+          "  Alice Smith ",
+          "Bob Jones",
+          "Charlie Brown",
+          "DAVID WHITE",
+          "Eva Green",
+          "Bob Jones",
+          "Frank Castle",
+          "Grace Lee",
+          "Henry Ford",
+          "  Irene Adler",
+      ],  # Messy spacing & mixed case
+      "Category": [
+          "Electronics",
+          "Furniture",
+          "Electronics",
+          "Clothing",
+          None,
+          "Furniture",
+          "Clothing",
+          "Electronics",
+          "Furniture",
+          "Clothing",
+      ],  # Missing value
+      "Sales Amount": [
+          "1200.50",
+          "450.00",
+          "invalid_val",
+          "300",
+          "850.25",
+          "450.00",
+          "150.00",
+          None,
+          "920.00",
+          "610.75",
+      ],  # String numbers & missing
+      "Order Date": [
+          "2026-01-01",
+          "2026-01-02",
+          "01/03/2026",
+          "2026-01-04",
+          "2026-01-05",
+          "2026-01-02",
+          "invalid_date",
+          "2026-01-07",
+          "2026-01-08",
+          "2026-01-09",
+      ],  # Mixed date formats & invalid
+  }
+  return pd.DataFrame(data)
+
+
+# 3. Sidebar: File Upload & Automation Rules
+st.sidebar.header("📁 Data Management")
+uploaded_file = st.sidebar.file_uploader(
+    "Upload Messy CSV or Excel file", type=["csv", "xlsx"]
+)
+
+if uploaded_file is not None:
+  try:
+    if uploaded_file.name.endswith(".csv"):
+      df_raw = pd.read_csv(uploaded_file)
+    else:
+      df_raw = pd.read_excel(uploaded_file)
+  except Exception as e:
+    st.sidebar.error(f"Error loading file: {e}")
+    df_raw = load_messy_sample_data()
+else:
+  df_raw = load_messy_sample_data()
+  st.sidebar.info(
+      "Using built-in sample messy data. Upload your own file to run the"
+      " automated cleaning pipeline."
+  )
+
+st.sidebar.markdown("---")
+st.sidebar.header("⚙️ Cleaning Rules Configuration")
+
+drop_duplicates = st.sidebar.checkbox(
+    "Remove Duplicate Rows", value=True, help="Drops exact duplicate rows."
+)
+drop_null_ids = st.sidebar.checkbox(
+    "Drop Rows with Missing IDs/Primary Keys",
+    value=True,
+    help="Removes rows where key identifiers are null.",
+)
+impute_strategy = st.sidebar.selectbox(
+    "Missing Numeric Values Strategy",
+    options=["Drop Rows", "Fill with Median", "Fill with 0"],
+    index=1,
+)
+trim_whitespace = st.sidebar.checkbox(
+    "Trim Whitespace & Standardize Text",
+    value=True,
+    help="Cleans extra spaces and normalizes text case.",
+)
+
+
+# 4. Automated Cleaning Pipeline Function
+def run_cleaning_pipeline(
+    df, drop_dups, drop_nulls, num_impute, trim_text
+):
+  df_clean = df.copy()
+
+  initial_rows = len(df_clean)
+  cleaning_log = []
+
+  # Step 1: Handle Duplicates
+  if drop_dups:
+    dups_count = df_clean.duplicated().sum()
+    df_clean = df_clean.drop_duplicates()
+    if dups_count > 0:
+      cleaning_log.append(f"Removed {dups_count} duplicate rows.")
+
+  # Step 2: Trim Whitespace and Fix Text Case
+  if trim_text:
+    for col in df_clean.select_dtypes(include=["object"]).columns:
+      df_clean[col] = df_clean[col].astype(str).str.strip()
+      # Convert 'nan' strings back to actual NaN
+      df_clean[col] = df_clean[col].replace(
+          ["nan", "None", "NAT"], pd.NA, regex=False
+      )
+    cleaning_log.append("Trimmed whitespace across all text columns.")
+
+  # Step 3: Handle Missing Primary Keys / Identifiers if any columns resemble IDs
+  if drop_nulls:
+    id_cols = [
+        c
+        for c in df_clean.columns
+        if "id" in c.lower() or "code" in c.lower()
+    ]
+    if id_cols:
+      for col in id_cols:
+        nulls_before = df_clean[col].isna().sum()
+        df_clean = df_clean.dropna(subset=[col])
+        if nulls_before > 0:
+          cleaning_log.append(
+              f"Dropped {nulls_before} rows with missing values in ID column"
+              f" '{col}'."
+          )
+
+  # Step 4: Clean Numeric Columns (Extract numbers if stored as strings)
+  for col in df_clean.columns:
+    # Try converting columns that look numeric
+    if df_clean[col].dtype == "object":
+      try:
+        converted = pd.to_numeric(df_clean[col], errors="coerce")
+        # If a significant portion converted successfully, apply it
+        if converted.notna().sum() > 0.5 * len(df_clean):
+          df_clean[col] = converted
+          cleaning_log.append(
+              f"Converted column '{col}' from text to numeric format."
+          )
+      except Exception:
+        pass
+
+  # Step 5: Handle Missing Numeric Values
+  num_cols = df_clean.select_dtypes(
+      include=["float64", "int64"]
+  ).columns.tolist()
+  for col in num_cols:
+    nulls = df_clean[col].isna().sum()
+    if nulls > 0:
+      if num_impute == "Drop Rows":
+        df_clean = df_clean.dropna(subset=[col])
+        cleaning_log.append(
+            f"Dropped {nulls} rows with missing values in '{col}'."
+        )
+      elif num_impute == "Fill with Median":
+        median_val = df_clean[col].median()
+        df_clean[col] = df_clean[col].fillna(median_val)
+        cleaning_log.append(
+            f"Imputed {nulls} missing values in '{col}' with median"
+            f" ({median_val})."
+        )
+      elif num_impute == "Fill with 0":
+        df_clean[col] = df_clean[col].fillna(0)
+        cleaning_log.append(
+            f"Imputed {nulls} missing values in '{col}' with 0."
+        )
+
+  # Step 6: Handle Date Columns
+  date_cols = [
+      c
+      for c in df_clean.columns
+      if "date" in c.lower() or "time" in c.lower()
+  ]
+  for col in date_cols:
+    try:
+      df_clean[col] = pd.to_datetime(df_clean[col], errors="coerce")
+      cleaning_log.append(
+          f"Standardized date format for column '{col}' to YYYY-MM-DD."
+      )
+    except Exception:
+      pass
+
+  final_rows = len(df_clean)
+  return df_clean, cleaning_log, initial_rows, final_rows
+
+
+cleaned_df, logs, start_rows, end_rows = run_cleaning_pipeline(
+    df_raw,
+    drop_duplicates,
+    drop_null_ids,
+    impute_strategy,
+    trim_whitespace,
+)
+
+# 5. Main Dashboard Layout
+st.title("🧹 Automated Data Cleaning & Reporting Pipeline")
+st.markdown(
+    "Automate data preprocessing, handle anomalies, and generate instant"
+    " analytical reports."
+)
+st.markdown("---")
+
+# High-Level Metrics (Before vs After)
+col1, col2, col3, col4 = st.columns(4)
+col1.metric("Initial Row Count", f"{start_rows:,}")
+col2.metric("Cleaned Row Count", f"{end_rows:,}")
+col3.metric("Rows Cleaned/Dropped", f"{start_rows - end_rows:,}")
+col4.metric(
+    "Quality Score",
+    f"{(end_rows / start_rows * 100):.1f}%" if start_rows > 0 else "0%",
+)
+
+st.markdown("---")
+
+# 6. Tabbed Interface for Workflow Inspection
+tab1, tab2, tab3 = st.tabs(
+    ["📋 Data Preview", "🛠️ Cleaning Audit Logs", "📊 Automated Visual Report"]
+)
+
+with tab1:
+  st.subheader("Raw Data vs. Cleaned Data Comparison")
+  col_a, col_b = st.columns(2)
+  with col_a:
+    st.markdown("**Original Dataset (Messy)**")
+    st.dataframe(df_raw, use_container_width=True)
+  with col_b:
+    st.markdown("**Processed Dataset (Cleaned)**")
+    st.dataframe(cleaned_df, use_container_width=True)
+
+  # Download Cleaned Data
+  output = io.BytesIO()
+  with pd.ExcelWriter(output, engine="openpyxl") as writer:
+    cleaned_df.to_excel(writer, index=False, sheet_name="Cleaned_Data")
+  excel_data = output.getvalue()
+
+  st.download_button(
+      label="📥 Download Cleaned Report (Excel)",
+      data=excel_data,
+      file_name="cleaned_report_data.xlsx",
+      mime=(
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+      ),
+  )
+
+with tab2:
+  st.subheader("Automated Transformation Audit Log")
+  if logs:
+    for i, log in enumerate(logs, 1):
+      st.success(f"{i}. {log}")
+  else:
+    st.info("No cleaning operations were triggered or required.")
+
+with tab3:
+  st.subheader("Automated Visual Summary Report")
+
+  # Automatically detect numeric and categorical columns for automated charts
+  num_cols = cleaned_df.select_dtypes(
+      include=["float64", "int64"]
+  ).columns.tolist()
+  cat_cols = cleaned_df.select_dtypes(
+      include=["object", "category"]
+  ).columns.tolist()
+
+  if len(num_cols) > 0:
+    target_num = num_cols[0]
+    if len(cat_cols) > 0:
+      target_cat = cat_cols[0]
+
+      # Aggregated Bar Chart
+      fig_bar = px.bar(
+          cleaned_df.groupby(target_cat)[target_num].sum().reset_index(),
+          x=target_cat,
+          y=target_num,
+          title=f"Total {target_num} by {target_cat}",
+          template="plotly_white",
+          color=target_cat,
+      )
+      st.plotly_chart(fig_bar, use_container_width=True)
+    else:
+      # Distribution Histogram
+      fig_hist = px.histogram(
+          cleaned_df,
+          x=target_num,
+          title=f"Distribution of {target_num}",
+          template="plotly_white",
+      )
+      st.plotly_chart(fig_hist, use_container_width=True)
+  else:
+    st.info(
+        "Insufficient numeric columns found in the cleaned dataset to"
+        " auto-generate charts."
+    )
